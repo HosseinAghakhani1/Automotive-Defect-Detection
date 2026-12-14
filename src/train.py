@@ -74,7 +74,7 @@ def train_model(dataset_path, output_path):
     print("Model saved:", output)
 
 
-if name == "__main__":
+if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
 
