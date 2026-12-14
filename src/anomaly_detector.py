@@ -51,7 +51,7 @@ class AnomalyDetector:
 
         for image in normal_images:
 
-            patches, _,  = self.extract_patches(
+            patches, ,  = self.extract_patches(
                 image
             )
 
