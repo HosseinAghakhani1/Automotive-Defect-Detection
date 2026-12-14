@@ -1,0 +1,68 @@
+name: Automotive AI Inspection
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-system:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check Python syntax
+        run: python -m compileall src app.py
+
+      - name: Test AI inspection engine
+        run: |
+          python - <<'PY'
+          import numpy as np
+          from PIL import Image
+          from src.anomaly_detector import AnomalyDetector
+
+          rng = np.random.default_rng(42)
+
+          images = [
+              Image.fromarray(
+                  rng.integers(
+                      100, 150,
+                      (256, 256, 3),
+                      dtype=np.uint8
+                  )
+              )
+              for _ in range(12)
+          ]
+
+          detector = AnomalyDetector(max_patches=2000)
+          detector.fit(images[:8])
+          detector.calibrate(images[8:11])
+
+          result = detector.predict(images[11])
+
+          assert result["status"] in ["PASS", "FAIL"]
+          assert result["heatmap"].shape == (256, 256)
+          assert np.isfinite(result["anomaly_score"])
+
+          print("AI inspection engine test passed")
+          print("Status:", result["status"])
+          print("Score:", result["anomaly_score"])
+          print("Threshold:", result["threshold"])
+          PY
+
