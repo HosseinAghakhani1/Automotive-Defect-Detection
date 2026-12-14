@@ -23,7 +23,9 @@ jobs:
 
       - name: Install Anomalib
         run: |
-          pip install "anomalib[core]==2.1.0"
+          pip install "anomalib[core]==2.1.0" "jsonargparse[signatures]==4.35.0"
+          pip check
+          anomalib --help
 
       - name: Train professional PatchCore
         run: |
