@@ -8,7 +8,7 @@ from .feature_extractor import FeatureExtractor
 
 class AnomalyDetector:
 
-    def _init__(self, max_patches=10000):
+    def __init__(self, max_patches=10000):
 
         self.device = torch.device(
             "cuda" if torch.cuda.is_available()
