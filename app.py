@@ -1,169 +1,88 @@
-import streamlit as st
-import numpy as np
-import cv2
-import pickle
-
+import json
 from pathlib import Path
+import tempfile
+import numpy as np
 from PIL import Image
-from src.anomaly_detector import AnomalyDetector
+import torch
+import torch.nn.functional as F
+from torchvision import models, transforms
+import streamlit as st
 
+def features(files, net):
+    tf = transforms.Compose([
+        transforms.Resize((256, 256)),
+        transforms.ToTensor(),
+        transforms.Normalize([.485,.456,.406], [.229,.224,.225])])
+    result = []
+    with torch.inference_mode():
+        for p in files:
+            with Image.open(p) as im:
+                x = tf(im.convert('RGB')).unsqueeze(0)
+            x = net.maxpool(net.relu(net.bn1(net.conv1(x))))
+            a = net.layer2(net.layer1(x))
+            b = net.layer3(a)
+            a = F.avg_pool2d(a, 3, 1, 1)
+            b = F.avg_pool2d(b, 3, 1, 1)
+            b = F.interpolate(b, size=a.shape[-2:], mode='bilinear', align_corners=False)
+            f = torch.cat([a,b], 1).flatten(2).transpose(1,2)
+            result.append(F.adaptive_avg_pool1d(f,512)[0].numpy())
+            if len(result) % 20 == 0:
+                print('Features', len(result), flush=True)
+    return np.stack(result)
 
-st.set_page_config(
-    page_title="Automotive Quality Control",
-    page_icon="⚙️",
-    layout="wide"
-)
-
-st.title("Automotive AI Defect Detection")
-
-st.subheader(
-    "Intelligent Industrial Quality Inspection"
-)
-
-st.sidebar.header("System Information")
-st.sidebar.write("Model: ResNet18 + Patch KNN")
-st.sidebar.write("Application: Automotive Inspection")
-st.sidebar.write("Version: 1.0")
+def maps(q, bank):
+    shape = q.shape
+    q = q.reshape(-1, shape[-1])
+    bn = np.einsum('ij,ij->i',bank,bank)
+    result = []
+    for start in range(0,len(q),128):
+        a = q[start:start+128]
+        d = a @ bank.T
+        d *= -2
+        d += bn
+        v = d.min(1) + np.einsum('ij,ij->i',a,a)
+        result.append(np.sqrt(np.maximum(v,0)))
+    return np.concatenate(result).reshape(shape[:2])
 
 
 @st.cache_resource
-def load_detector():
+def load_model():
+    with np.load('model.npz', allow_pickle=False) as z:
+        bank = z['bank'].astype(np.float32, copy=False)
+    report = json.loads(Path('loo_results.json').read_text())
+    if report['smoke_run_not_valid'] or bank.shape != (327680, 512):
+        raise ValueError('Full model and calibration required')
+    threshold = float(report['new_threshold'])
+    if not np.isfinite(threshold) or threshold <= 0:
+        raise ValueError('Invalid threshold')
+    torch.set_num_threads(4)
+    net = models.wide_resnet50_2(weights=models.Wide_ResNet50_2_Weights.IMAGENET1K_V1).eval()
+    return bank, threshold, net
 
-    model_path = Path("models/detector.pkl")
-
-    detector = AnomalyDetector()
-
-    with open(model_path, "rb") as file:
-        model = pickle.load(file)
-
-    detector.memory_bank = model["memory_bank"]
-    detector.threshold = model["threshold"]
-
-    detector.knn.fit(detector.memory_bank)
-
-    return detector
-
-
-uploaded_file = st.file_uploader(
-    "Upload an automotive component image",
-    type=["jpg", "jpeg", "png", "bmp"]
-)
-
-if uploaded_file is not None:
-
-    image = Image.open(uploaded_file).convert("RGB")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        st.subheader("Original Component")
-
-        st.image(
-            image,
-            use_container_width=True
-        )
-
-    if st.button("Run AI Inspection"):
-
-        if not Path("models/detector.pkl").exists():
-
-            st.error(
-                "Model not found. Train the model first."
-            )
-
-            st.stop()
-
-        with st.spinner("Inspecting component..."):
-
-            detector = load_detector()
-
-            result = detector.predict(image)
-
-            score = result["anomaly_score"]
-            threshold = result["threshold"]
-
-            heatmap = result["heatmap"]
-
-            normalized = cv2.normalize(
-                heatmap,
-                None,
-                0,
-                255,
-                cv2.NORM_MINMAX
-            ).astype(np.uint8)
-
-            colored = cv2.applyColorMap(
-                normalized,
-                cv2.COLORMAP_JET
-            )
-
-            colored = cv2.cvtColor(
-                colored,
-                cv2.COLOR_BGR2RGB
-            )
-
-            original = np.array(
-                image.resize((256, 256))
-            )
-
-            overlay = cv2.addWeighted(
-                original,
-                0.6,
-                colored,
-                0.4,
-                0
-            )
-
-        with col2:
-
-            st.subheader("Anomaly Localization")
-
-            st.image(
-                overlay,
-                use_container_width=True
-            )
-
-        st.divider()
-
-        m1, m2, m3 = st.columns(3)
-
-        m1.metric(
-            "Inspection Result",
-            result["status"]
-        )
-
-        m2.metric(
-            "Anomaly Score",
-            f"{score:.4f}"
-        )
-
-        m3.metric(
-            "Detection Threshold",
-            f"{threshold:.4f}"
-        )
-
-        if result["defective"]:
-
-            st.error(
-                "FAIL: Potential defective component"
-            )
-
-        else:
-
-            st.success(
-                "PASS: No significant anomaly detected"
-            )
-
-        st.caption(
-            "Heatmap colors represent relative anomaly "
-            "intensity, not confirmed defect boundaries."
-        )
-
-st.divider()
-
-st.caption(
-    "Automotive AI Quality Control | "
-    "Computer Vision and Deep Learning"
-)
-
+st.title('Automotive Defect Detection')
+st.caption('MVTec screw research prototype - not production validated')
+if not all(Path(p).is_file() for p in ['model.npz', 'loo_results.json']):
+    st.info('Place model.npz and loo_results.json beside app.py.')
+    st.stop()
+upload = st.file_uploader('Upload a screw image', type=['png','jpg','jpeg'])
+if upload is not None:
+    bank, threshold, net = load_model()
+    im = Image.open(upload).convert('RGB')
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'image.png'
+        im.save(path)
+        heat = maps(features([path], net), bank)[0]
+    score = float(heat.max())
+    st.metric('Anomaly score', f'{score:.6f}')
+    st.write('Threshold:', threshold)
+    if score > threshold:
+        st.error('FAIL - anomaly detected')
+    else:
+        st.success('PASS - no anomaly detected')
+    v = np.clip(heat.reshape(32,32) / (2 * threshold), 0, 1)
+    mask = Image.fromarray((v * 255).astype('uint8')).resize((256,256))
+    a = np.asarray(mask, dtype=np.float32) / 255
+    color = np.stack([a, 1-abs(2*a-1), 1-a], -1) * 255
+    original = np.asarray(im.resize((256,256)), dtype=np.float32)
+    overlay = (0.5 * original + 0.5 * color).astype('uint8')
+    st.image([im, overlay], caption=['Input', 'Anomaly heatmap'])
