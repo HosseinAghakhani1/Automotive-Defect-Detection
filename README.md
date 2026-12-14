@@ -28,6 +28,7 @@ Run `screw_patchknn.yml` with Quick test disabled. Then run the LOO calibration 
 The reported benchmark uses the same test set inspected during development; it is not independent validation. LOO calibration is approximate, not an exact split-conformal guarantee. This is a research prototype, not a production-qualified inspection system.
 
 ## Demo
+![Application Demo](./demo.png)
 
 Download the original `screw-results` artifact and extract `model.npz` beside `app.py`. Download the calibration artifact and extract `loo_results.json` beside it. Install dependencies from `requirements-demo.txt`, then run `streamlit run app.py`. The demo uses the exact saved calibration threshold rather than the rounded log value. Internet access is needed for pretrained weights on first use.
 
