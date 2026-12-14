@@ -23,10 +23,10 @@ jobs:
 
       - name: Install Anomalib
         run: |
-          pip install "anomalib[core]==2.1.0" "jsonargparse[signatures]==4.35.0"
+          pip install "anomalib[core]==2.1.0" "jsonargparse[signatures]==4.35.0" tensorboard
           pip check
-          anomalib --help
-
+          python -c "from anomalib.loggers import AnomalibTensorBoardLogger"
+          anomalib train --help
       - name: Train professional PatchCore
         run: |
           anomalib train --model Patchcore --data MVTecAD --data.category screw --model.backbone wide_resnet50_2 --model.coreset_sampling_ratio 0.1 --trainer.accelerator cpu --trainer.devices 1
