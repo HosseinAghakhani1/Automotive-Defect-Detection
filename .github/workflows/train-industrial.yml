@@ -1,0 +1,69 @@
+name: Industrial Model Training
+
+on:
+  workflow_dispatch:
+
+jobs:
+  train-and-evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU PyTorch
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install huggingface_hub
+
+      - name: Download industrial dataset
+        run: |
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          from pathlib import Path
+
+          snapshot_download(
+              repo_id="jiang-cc/MMAD",
+              repo_type="dataset",
+              revision="e88b7bd615ad582b0a7e8238066a9fb293a072b4",
+              allow_patterns=["MVTec-AD/screw/*"],
+              local_dir="datasets",
+              max_workers=4
+          )
+
+          root = Path("datasets/MVTec-AD/screw")
+          train = list((root / "train/good").glob("*.png"))
+          test = list((root / "test").rglob("*.png"))
+
+          assert len(train) >= 10, "Training images missing"
+          assert len(test) > 0, "Test images missing"
+
+          print("Training images:", len(train))
+          print("Test images:", len(test))
+          PY
+
+      - name: Train model
+        run: |
+          python -m src.train --dataset datasets/MVTec-AD/screw --output models/detector.pkl
+
+      - name: Evaluate model
+        run: |
+          python -m src.evaluate --dataset datasets/MVTec-AD/screw --model models/detector.pkl
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: industrial-evaluation
+          path: reports/metrics.json
+          if-no-files-found: error
+
