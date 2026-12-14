@@ -1,0 +1,38 @@
+name: Professional PatchCore V3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  train-patchcore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyTorch
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install Anomalib
+        run: |
+          pip install "anomalib[core]==2.1.0"
+
+      - name: Train professional PatchCore
+        run: |
+          anomalib train --model Patchcore --data MVTecAD --data.category screw --model.backbone wide_resnet50_2 --model.coreset_sampling_ratio 0.1 --trainer.accelerator cpu --trainer.devices 1
+
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: patchcore-v3-results
+          path: results/
+
