@@ -1,355 +1,147 @@
-name: screw-patch-knn
-on:
+name: Screw Patch KNN
+'on':
   workflow_dispatch:
     inputs:
       smoke:
-        description: Quick test on a small subset
+        description: Quick test
         type: boolean
         default: false
-      dataset_url:
-        description: Optional override for screw archive URL
-        required: false
 permissions:
   contents: read
 jobs:
-  run:
+  inspection:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      HOST: https://mvtec-datasets.com
-      FILE: datasets/mvtec_anomaly_detection/screw.tar.xz
-      OVERRIDE: ${{ inputs.dataset_url }}
       SMOKE: ${{ inputs.smoke }}
-      IDX: https://download.pytorch.org/whl/cpu
-      PYTHONUNBUFFERED: "1"
+      OPENBLAS_NUM_THREADS: '4'
+      OMP_NUM_THREADS: '4'
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Install CPU dependencies
+          python-version: '3.11'
+      - name: Install
         run: |
-          pip install --upgrade pip
           pip install numpy==1.26.4 pillow==10.4.0
-          pip install torch==2.5.1 torchvision==0.20.1 --index-url $IDX
-          python -c "import torch;print(torch.__version__)"
-      - name: Cache pretrained weights
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/torch
-          key: torch-wrn50-v1
-      - name: Get dataset
+          pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+          pip check
+      - name: Data
         run: |
-          mkdir -p data/x
-          URL="${OVERRIDE:-$HOST/$FILE}"
-          R=""
-          if [ -d data/screw ]; then
-            R=data/screw
-          else
-            echo "Downloading $URL"
-            curl -fL --retry 3 -o data/ds.bin "$URL"
-            if unzip -tq data/ds.bin > /dev/null 2>&1; then
-              unzip -q data/ds.bin -d data/x
-            else
-              tar -xf data/ds.bin -C data/x
-            fi
-            R=$(find data/x -type d -name screw | head -n 1)
-          fi
-          [ -n "$R" ] || { echo "screw folder not found"; exit 1; }
-          echo "MV_ROOT=$R" >> "$GITHUB_ENV"
-      - name: Write detector
+          mkdir -p data
+          curl -fL --retry 3 https://mvtec-datasets.com/datasets/mvtec_anomaly_detection/screw.tar.xz -o data/screw.tar.xz
+          tar -xJf data/screw.tar.xz -C data
+      - name: Train and evaluate
         run: |
-          cat > pc.py <<'PY'
-          """Patch-kNN screw detector (own code, PatchCore-style idea)."""
-          import csv, glob, hashlib, json, os, sys, time
+          cat > detector.py <<'PY'
+          import os, json, hashlib, csv
+          from pathlib import Path
           import numpy as np
           from PIL import Image
+          import torch
+          import torch.nn.functional as F
+          from torchvision import models, transforms
 
-          E = os.environ.get
-          ROOT = E("MV_ROOT", "data/screw")
-          SIZE = int(E("SIZE", "256"))
-          DIM = int(E("DIM", "512"))
-          FOLDS = int(E("FOLDS", "3"))
-          Q = float(E("Q", "0.95"))
-          SMOKE = E("SMOKE", "false") == "true"
-          SEED = 0
-          EXT = (".png", ".jpg", ".jpeg", ".bmp")
-          OUT = "out"
-          _M = {}
+          def paths(root):
+              return sorted(p for p in root.rglob('*.png'))
 
+          def digest(p):
+              return hashlib.sha256(p.read_bytes()).digest()
 
-          def imgs(d):
-              fs = glob.glob(d + "/**/*", recursive=True)
-              return sorted(p for p in fs if p.lower().endswith(EXT))
+          def features(files, net):
+              tf = transforms.Compose([
+                  transforms.Resize((256, 256)),
+                  transforms.ToTensor(),
+                  transforms.Normalize([.485,.456,.406], [.229,.224,.225])])
+              result = []
+              with torch.inference_mode():
+                  for p in files:
+                      with Image.open(p) as im:
+                          x = tf(im.convert('RGB')).unsqueeze(0)
+                      x = net.maxpool(net.relu(net.bn1(net.conv1(x))))
+                      a = net.layer2(net.layer1(x))
+                      b = net.layer3(a)
+                      a = F.avg_pool2d(a, 3, 1, 1)
+                      b = F.avg_pool2d(b, 3, 1, 1)
+                      b = F.interpolate(b, size=a.shape[-2:], mode='bilinear', align_corners=False)
+                      f = torch.cat([a,b], 1).flatten(2).transpose(1,2)
+                      result.append(F.adaptive_avg_pool1d(f,512)[0].numpy())
+                      if len(result) % 20 == 0:
+                          print('Features', len(result), flush=True)
+              return np.stack(result)
 
-
-          def kind(p):
-              return os.path.basename(os.path.dirname(p))
-
-
-          def sub(r, a, n):
-              return sorted(r.choice(len(a), min(n, len(a)), replace=False))
-
-
-          def lists(smoke=False):
-              tr = imgs(ROOT + "/train/good")
-              te = imgs(ROOT + "/test")
-              y = np.array([kind(p) != "good" for p in te], int)
-              if smoke:
-                  r = np.random.RandomState(SEED)
-                  tr = [tr[k] for k in sub(r, tr, 48)]
-                  g = np.where(y == 0)[0]
-                  d = np.where(y == 1)[0]
-                  k = np.sort(np.concatenate(
-                      [g[sub(r, g, 10)], d[sub(r, d, 20)]]))
-                  te = [te[j] for j in k]
-                  y = y[k]
-              return tr, te, y
-
-
-          def md5(p):
-              with open(p, "rb") as f:
-                  return hashlib.md5(f.read()).hexdigest()
-
-
-          def check():
-              for d in ("train/good", "test/good", "test"):
-                  if not os.path.isdir(ROOT + "/" + d):
-                      sys.exit("SCHEMA FAIL: missing " + d)
-              tr, te, y = lists()
-              sizes = set()
-              for p in tr + te:
-                  with Image.open(p) as im:
-                      im.verify()
-                  with Image.open(p) as im:
-                      sizes.add(im.size)
-              print("train/good:", len(tr))
-              print("test good:", int((y == 0)
-
-.sum()))
-              print("test defect:", int(y.sum()))
-              print("test folders:", sorted(os.listdir(ROOT + "/test")))
-              print("image sizes:", sizes)
-              gt = os.path.isdir(ROOT + "/ground_truth")
-              print("ground_truth dir:", gt)
-              if y.sum() == 0 or (y == 0).sum() == 0:
-                  sys.exit("SCHEMA FAIL: test needs good and defect images")
-              if len(tr) < 100:
-                  sys.exit("SCHEMA FAIL: only %d train images" % len(tr))
-              if {md5(p) for p in tr} & {md5(p) for p in te}:
-                  sys.exit("LEAK FAIL: same file in train and test")
-              print("schema OK, no train/test file overlap")
-
-
-          def model():
-              if not _M:
-                  import torch
-                  import torchvision as tv
-                  torch.set_num_threads(os.cpu_count() or 2)
-                  w = tv.models.Wide_ResNet50_2_Weights.IMAGENET1K_V1
-                  _M["m"] = tv.models.wide_resnet50_2(weights=w).eval()
-              return _M["m"]
-
-
-          def feats(paths, bs=8):
-              import torch
-              import torch.nn.functional as F
-              m = model()
-              mu = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
-              sd = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
-              out = []
-              for i in range(0, len(paths), bs):
-                  x = [np.asarray(Image.open(p).convert("RGB").resize(
-                      (SIZE, SIZE), Image.BILINEAR)) for p in paths[i:i + bs]]
-                  x = torch.from_numpy(np.stack(x)).permute(0, 3, 1, 2)
-                  x = (x.float() / 255 - mu) / sd
-                  with torch.no_grad():
-                      h = m.maxpool(m.relu(m.bn1(m.conv1(x))))
-                      l2 = m.layer2(m.layer1(h))
-                      l3 = m.layer3(l2)
-                      a = F.avg_pool2d(l2, 3, 1, 1)
-                      b = F.avg_pool2d(l3, 3, 1, 1)
-                      b = F.interpolate(b, size=a.shape[-2:],
-                                        mode="bilinear", align_corners=False)
-                      f = torch.cat([a, b], 1)
-                      n, c, hh, ww = f.shape
-                      f = f.permute(0, 2, 3, 1).reshape(n  hh  ww, 1, c)
-                      f = F.adaptive_avg_pool1d(f, DIM)
-                      f = f.reshape(n, hh  ww, DIM)
-                  out.append(f.numpy())
-                  print("  feats", min(i + bs, len(paths)), "/",
-                        len(paths), flush=True)
-              return np.concatenate(out).astype(np.float32)
-
-
-          def nn_dist(q, bank, chunk=256):
-              bn = (bank  2).sum(1)
-              out = np.empty(len(q), np.float32)
-              for i in range(0, len(q), chunk):
-                  a = q[i:i + chunk]
+          def maps(q, bank):
+              shape = q.shape
+              q = q.reshape(-1, shape[-1])
+              bn = np.einsum('ij,ij->i',bank,bank)
+              result = []
+              for start in range(0,len(q),128):
+                  a = q[start:start+128]
                   d = a @ bank.T
-                  d = -2
+                  d *= -2
                   d += bn
-                  d = d.min(1) + (a * 2).sum(1)
-                  out[i:i + chunk] = np.sqrt(np.maximum(d, 0))
-              return out
-
-
-          def score_maps(F_, bank):
-              n, p, d = F_.shape
-              return nn_dist(F_.reshape(-1, d), bank).reshape(n, p)
-
-
-          def oof(Ftr):
-              n, d = len(Ftr), Ftr.shape[-1]
-              idx = np.random.RandomState(SEED).permutation(n)
-              parts = np.array_split(idx, FOLDS)
-              s = np.zeros(n, np.float32)
-              for k, v in enumerate(parts):
-                  fit = np.concatenate(
-                      [parts[j] for j in range(FOLDS) if j != k])
-                  s[v] = score_maps(Ftr[v], Ftr[fit].reshape(-1, d)).max(1)
-                  print("  oof fold", k + 1, "/", FOLDS, flush=True)
-              return s
-
-
-          def auroc(y, s):
-              p, q = s[y == 1], s[y == 0]
-              gt = (p[:, None] > q[None]).sum()
-              eq = (p[:, None] == q[None]).sum()
-              return float((gt + 0.5  eq) / (len(p) * len(q)))
-
-
-          def at(y, s, t):
-              p = (s > t).astype(int)
-              tp = int(((p == 1) & (y == 1)).sum())
-
-tn = int(((p == 0) & (y == 0)).sum())
-              fp = int(((p == 1) & (y == 0)).sum())
-              fn = int(((p == 0) & (y == 1)).sum())
-              return dict(thr=float(t), acc=(tp + tn) / len(y),
-                          recall=tp / max(tp + fn, 1),
-                          spec=tn / max(tn + fp, 1),
-                          tp=tp, tn=tn, fp=fp, fn=fn)
-
-
-          def heat(m):
-              g = int(round(np.sqrt(len(m))))
-              v = (np.clip(m.reshape(g, g), 0, 1)  255).astype("uint8")
-              im = Image.fromarray(v).resize((SIZE, SIZE), Image.BILINEAR)
-              v = np.asarray(im, np.float32) / 255
-              return np.stack([v, 1 - abs(2  v - 1), 1 - v], -1)  255
-
-
-          def panel(path, m, thr):
-              im = Image.open(path).convert("RGB").resize((SIZE, SIZE))
-              a = np.asarray(im, np.float32)
-              o = 0.5  a + 0.5  heat(m / (2  thr))
-              both = np.concatenate([a, o], 1).astype("uint8")
-              return Image.fromarray(both)
-
-
-          def examples(te, y, s, maps, thr):
-              os.makedirs(OUT + "/examples", exist_ok=True)
-              o = np.argsort(-s)
-              d = [i for i in o if y[i] == 1]
-              g = [i for i in o if y[i] == 0]
-              for i in dict.fromkeys(d[:4] + d[-2:] + g[:2] + g[-2:]):
-                  ok = "ok" if (s[i] > thr) == bool(y[i]) else "WRONG"
-                  nm = "%s_%s_%s_%s.png" % (
-                      "defect" if y[i] else "good", ok, kind(te[i]),
-                      os.path.splitext(os.path.basename(te[i]))[0])
-                  panel(te[i], maps[i], thr).save(OUT + "/examples/" + nm)
-
+                  v = d.min(1) + np.einsum('ij,ij->i',a,a)
+                  result.append(np.sqrt(np.maximum(v,0)))
+              return np.concatenate(result).reshape(shape[:2])
 
           def main():
-              t0 = time.time()
-              tr, te, y = lists(SMOKE)
-              if {md5(p) for p in tr} & {md5(p) for p in te}:
-                  sys.exit("LEAK FAIL: train/test overlap")
-              print("train", len(tr), "test", len(te), flush=True)
-              Ftr, Fte = feats(tr), feats(te)
-              d = Ftr.shape[-1]
-              o = oof(Ftr)
-              thr = float(np.quantile(o, Q))
-              bank = Ftr.reshape(-1, d)
-              maps = score_maps(Fte, bank)
-              s = maps.max(1)
-              p = at(y, s, thr)
-              ty = np.array([kind(q) for q in te])
-              res = dict(
-                  cfg=dict(size=SIZE, dim=DIM, folds=FOLDS, q=Q, smoke=SMOKE,
-                           n_train=len(tr), n_test=len(te)),
-                  auroc=auroc(y, s), result=p,
-                  target_met=bool(p["acc"] >= .95 and p["recall"] >= .95),
-                  flagged_per_folder={t: [int(((s > thr) & (ty == t)).sum()),
-                                          int((ty == t).sum())]
-                                      for t in sorted(set(ty))},
-                  train_oof=dict(mean=float(o.mean()), max=float(o.max())),
-                  seconds=int(time.time() - t0))
-              os.makedirs(OUT, exist_ok=True)
-              with open(OUT + "/results.json", "w") as f:
-                  json.dump(res, f, indent=1)
-              with open(OUT + "/test_scores.csv", "w", newline="") as f:
+              torch.set_num_threads(4)
+              root = Path('data/screw')
+              tr = paths(root/'train/good')
+              te = paths(root/'test')
+              y = np.array([p.parent.name != 'good' for p in te])
+              assert (len(tr),len(te),int(y.sum())) == (320,160,119)
+              assert not ({digest(p) for p in tr} & {digest(p) for p in te})
+              rng = np.random.default_rng(42)
+              smoke = os.getenv('SMOKE') == 'true'
+              if smoke:
+                  tr = [tr[i] for i in rng.permutation(len(tr))[:48]]
+                  ids = np.r_[np.flatnonzero(~y)[:10],np.flatnonzero(y)[:20]]
+                  te = [te[i] for i in ids]
+                  y = y[ids]
+              net = models.wide_resnet50_2(weights=models.Wide_ResNet50_2_Weights.IMAGENET1K_V1).eval()
+              train = features(tr,net)
+              test = features(te,net)
+              folds = np.array_split(rng.permutation(len(tr)),3)
+              val = []
+              for i, ids in enumerate(folds):
+                  fit = np.concatenate([f for j,f in enumerate(folds) if j != i])
+                  bank = train[fit].reshape(-1,512)
+                  val.extend(maps(train[ids],bank).max(1))
+                  print('Calibration fold',i+1,flush=True)
+              threshold = float(np.quantile(val,.95))
+              bank = train.reshape(-1,512)
+              heat = maps(test,bank)
+              s = heat.max(1)
+              p = s > threshold
+              tp = int((p & y).sum())
+              tn = int((~p & ~y).sum())
+              fp = int((p & ~y).sum())
+              fn = int((~p & y).sum())
+              a,b = s[y],s[~y]
+              auc = float(((a[:,None]>b).sum()+.5*(a[:,None]==b).sum())/(len(a)*len(b)))
+              r = dict(accuracy=(tp+tn)/len(y),recall=tp/(tp+fn),precision=tp/max(tp+fp,1),specificity=tn/(tn+fp),f1=2*tp/max(2*tp+fp+fn,1),auroc=auc,tp=tp,tn=tn,fp=fp,fn=fn,smoke=smoke,threshold=threshold)
+              r['target_met'] = not smoke and r['accuracy']>=.95 and r['recall']>=.95
+              out = Path('out')
+              out.mkdir(exist_ok=True)
+              (out/'results.json').write_text(json.dumps(r,indent=2))
+              np.savez(out/'model.npz',bank=bank,threshold=threshold)
+              with (out/'scores.csv').open('w') as f:
                   w = csv.writer(f)
-                  w.writerow(["path", "defect", "score", "flagged"])
-                  for q, a, b in zip(te, y, s):
-                      w.writerow([q, int(a), "%.5f" % b, int(b > thr)])
-              np.savez(OUT + "/model.npz", bank=bank.astype(np.float16),
-                       thr=thr, size=SIZE, dim=d, q=Q, oof=o)
-              examples(te, y, s, maps, thr)
-              print(json.dumps(res, indent=1))
-
-
-          def predict(img):
-              z = np.load(OUT + "/model.npz")
-              if int(z["size"]) != SIZE or int(z["dim"]) != DIM:
-                  sys.exit("SIZE/DIM env must match the saved model")
-              bank = z["bank"].astype(np.float32)
-              s = float(score_maps(feats([img]), bank).max())
-              t = float(z["thr"])
-              print("score %.4f thr %.4f -> %s" % (
-                  s, t, "FAIL" if s > t else "PASS"))
-
-
-          if name == "__main__":
-              c =
-
-sys.argv[1]
-              if c == "predict":
-                  predict(sys.argv[2])
-              else:
-                  {"check": check, "run": main}[c]()
+                  w.writerow(['image','defect','score','flagged'])
+                  for path,label,score,flag in zip(te,y,s,p):
+                      w.writerow([str(path),int(label),float(score),int(flag)])
+              for i in np.argsort(s)[-10:]:
+                  v = np.clip(heat[i].reshape(32,32)/max(threshold,1e-8),0,1)
+                  im = Image.fromarray((v*255).astype('uint8')).resize((256,256))
+                  im.save(out/f'heat-{i}.png')
+              print(json.dumps(r,indent=2))
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  f.write('```json\n'+json.dumps(r,indent=2)+'\n```\n')
+          main()
           PY
-      - name: Validate schema and leakage
-        run: python pc.py check
-      - name: Run experiment
-        run: python pc.py run
-      - name: Job summary
-        run: |
-          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json
-          r = json.load(open("out/results.json"))
-          p = r["result"]
-          print("### Screw patch-kNN (threshold from train only)")
-          print("| metric | value |")
-          print("|---|---|")
-          print("| AUROC | %.4f |" % r["auroc"])
-          print("| Accuracy | %.4f |" % p["acc"])
-          print("| Recall | %.4f |" % p["recall"])
-          print("| Specificity | %.4f |" % p["spec"])
-          print("| TP/TN/FP/FN | %d/%d/%d/%d |" % (
-              p["tp"], p["tn"], p["fp"], p["fn"]))
-          print("| Both >= 0.95 | %s |" % r["target_met"])
-          print("| Run seconds | %d |" % r["seconds"])
-          print()
-          print("Flagged / total per test folder:")
-          for k, v in r["flagged_per_folder"].items():
-              print("- %s: %d / %d" % (k, v[0], v[1]))
-          PY
+          python detector.py
       - uses: actions/upload-artifact@v4
         with:
-          name: results
+          name: screw-results
           path: out/
-          retention-days: 14
-
+          if-no-files-found: error
