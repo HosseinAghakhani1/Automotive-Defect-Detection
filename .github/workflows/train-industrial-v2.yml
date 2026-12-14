@@ -1,0 +1,84 @@
+name: Industrial Model Training V2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  train-and-evaluate-v2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU PyTorch
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install huggingface_hub
+
+      - name: Check Python syntax
+        run: python -m compileall src app.py
+
+      - name: Download industrial dataset
+        run: |
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          from pathlib import Path
+
+          snapshot_download(
+              repo_id="jiang-cc/MMAD",
+              repo_type="dataset",
+              revision="e88b7bd615ad582b0a7e8238066a9fb293a072b4",
+              allow_patterns=["MVTec-AD/screw/*"],
+              local_dir="datasets",
+              max_workers=4
+          )
+
+          root = Path("datasets/MVTec-AD/screw")
+          train = list((root / "train/good").glob("*.png"))
+          test = list((root / "test").rglob("*.png"))
+
+          assert len(train) >= 10
+          assert len(test) == 160
+
+          print("Training images:", len(train))
+          print("Test images:", len(test))
+          PY
+
+      - name: Train V2 model
+        run: |
+          python -m src.train_v2 --dataset datasets/MVTec-AD/screw --output models/detector_v2.pkl
+
+      - name: Evaluate V2 model
+        run: |
+          python -m src.evaluate_v2 --dataset datasets/MVTec-AD/screw --model models/detector_v2.pkl
+
+      - name: Upload evaluation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: industrial-evaluation-v2
+          path: reports/metrics_v2.json
+          if-no-files-found: error
+
+      - name: Upload trained model
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-model-v2
+          path: models/detector_v2.pkl
+          if-no-files-found: error
+
