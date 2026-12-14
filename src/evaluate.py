@@ -105,7 +105,7 @@ def evaluate(dataset_path, model_path):
     return metrics
 
 
-if name == "__main__":
+if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
 
