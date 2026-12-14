@@ -1,0 +1,582 @@
+# Leave-one-image-out (LOO) calibration for the saved WideResNet50 Patch-KNN memory bank.
+#
+# What it does
+#   * Reads model.npz (full float32 bank, 1024 consecutive patches per training image) and
+#     scores.csv from an earlier run. NO retraining and NO CNN feature extraction.
+#   * Scores every training image against the bank with that image's own 1024 patches
+#     excluded (exact brute-force kNN, blocked matrix products).
+#   * Sets the threshold as the split-conformal-style order statistic of the LOO normal
+#     scores at alpha = 0.05 (fixed in the script, not an input).
+#   * Re-evaluates the saved test scores at that threshold. Test labels are used only for
+#     reporting, never to choose a value.
+#
+# Honest framing: follow-up benchmark, not independent validation (test results were seen
+# before this run). LOO conformal calibration is approximate, not an exact guarantee.
+#
+# Where the inputs come from
+#   * Leave source_run_id empty if out/model.npz and out/scores.csv are committed in the repo.
+#   * Otherwise give the run id of the earlier workflow run and the name of the artifact
+#     it uploaded (artifact_name must match the name used by that upload step).
+#
+# knn_k and image_agg must match how the ORIGINAL pipeline produced the saved test scores
+# (Euclidean distance, mean over k neighbours, image score = max over patches by default).
+# They are matching settings, not tuning knobs.
+
+name: LOO calibration (follow-up benchmark)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run id holding out/model.npz + scores.csv as an artifact (empty = use repo files)"
+        required: false
+        default: ""
+      artifact_name:
+        description: "Artifact name from that run"
+        required: false
+        default: "out"
+      knn_k:
+        description: "k used by the original scorer (mean distance to k nearest patches)"
+        required: false
+        default: "1"
+      image_agg:
+        description: "Original image-level aggregation: max or topk_mean"
+        required: false
+        default: "max"
+      max_images:
+        description: "Smoke test only: LOO for the first N images (0 = all; N>0 is NOT a valid calibration)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  loo-calibration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install numpy (only dependency)
+        run: python -m pip install --upgrade pip numpy
+
+      - name: Download saved artifacts from the earlier run
+        if: ${{ inputs.source_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: out_src
+
+      - name: Write calibration script
+        run: |
+          cat > loo_calibrate.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Exact leave-one-image-out (LOO) calibration for a Patch-KNN memory bank.
+
+          Inputs  : model.npz  (full float32 bank, shape (n_images * patches, D), + old threshold)
+                    scores.csv (test images: path, label, score, prediction)
+          No CNN feature extraction and no retraining are performed.
+
+          For every training image j, each of its `patches` patches is scored by its
+          Euclidean distance to the k nearest bank patches that do NOT belong to image j
+          (exact brute-force search, blocked matrix products). Image score = aggregate of
+          patch scores. The threshold is the split-conformal-style order statistic of the
+          LOO normal scores at a pre-fixed alpha. Test labels are used ONLY for reporting.
+          """
+          import argparse
+          import csv
+          import glob
+          import json
+          import math
+          import os
+          import sys
+          import time
+          from fractions import Fraction
+
+          import numpy as np
+
+          ALPHA_FIXED = 0.05  # fixed before evaluation; not tuned
+
+
+          # --------------------------------------------------------------------------
+          # Core numerical routines
+          # --------------------------------------------------------------------------
+          def _half_sq_norms(bank):
+              n = bank.shape[0]
+              out = np.empty(n, dtype=np.float32)
+              step = 65536
+              for s in range(0, n, step):
+                  b = bank[s:s + step].astype(np.float64)
+                  out[s:s + step] = 0.5 * np.einsum("ij,ij->i", b, b)
+              return out
+
+
+          def loo_patch_scores(bank, patches, k=1, q_images=2, c_images=16, images=None,
+                               progress=False):
+              """Per-patch LOO kNN scores.
+
+              bank   : float32 (N, D), already mean-centred (distances are shift invariant).
+              Returns: float64 array (n_selected_images, patches): mean distance to the k
+                       nearest patches belonging to OTHER images (exact up to float32
+                       tie-breaking in neighbour selection; distances are recomputed in
+                       float64 for the selected neighbours).
+              """
+              N, D = bank.shape
+              if N % patches != 0:
+                  raise ValueError("bank rows (%d) not divisible by patches (%d)" % (N, patches))
+              n_img = N // patches
+              if N - patches < k:
+                  raise ValueError("fewer than k patches remain after excluding own image")
+              sel = np.arange(n_img) if images is None else np.asarray(images, dtype=np.int64)
+              hb = _half_sq_norms(bank)
+              out = np.empty((len(sel), patches), dtype=np.float64)
+              t0 = time.time()
+              P = patches
+              for s0 in range(0, len(sel), q_images):
+                  qi = sel[s0:s0 + q_images]
+                  q = np.concatenate([bank[j * P:(j + 1) * P] for j in qi], axis=0)
+                  Q = q.shape[0]
+                  vb = np.full((Q, k), np.inf, dtype=np.float32)
+                  ib = np.zeros((Q, k), dtype=np.int64)
+                  rows = np.arange(Q)
+                  for c0 in range(0, n_img, c_images):
+                      c1 = min(c0 + c_images, n_img)
+                      b = bank[c0 * P:c1 * P]
+                      g = q @ b.T                                   # (Q, C) = q.b
+                      np.subtract(hb[c0 * P:c1 * P][None, :], g, out=g)  # 0.5|b|^2 - q.b
+                      for r, j in enumerate(qi):                    # exclude own image
+                          if c0 <= j < c1:
+                              g[r * P:(r + 1) * P, (j - c0) * P:(j - c0 + 1) * P] = np.inf
+                      if k == 1:
+                          cm = g.argmin(axis=1)
+                          cv = g[rows, cm]
+                          upd = cv < vb[:, 0]
+                          vb[upd, 0] = cv[upd]
+                          ib[upd, 0] = cm[upd] + c0 * P
+                      else:
+                          kk = min(k, g.shape[1])
+                          idx = np.argpartition(g, kk - 1, axis=1)[:, :kk]
+                          val = np.take_along_axis(g, idx, axis=1)
+                          allv = np.concatenate([vb, val], axis=1)
+                          alli = np.concatenate([ib, idx + c0 * P], axis=1)
+                          keep = np.argpartition(allv, k - 1, axis=1)[:, :k]
+                          vb = np.take_along_axis(allv, keep, axis=1)
+                          ib = np.take_along_axis(alli, keep, axis=1)
+                      del g
+                  diff = q[:, None, :].astype(np.float64) - bank[ib].astype(np.float64)
+                  dist = np.sqrt((diff * diff).sum(axis=-1))        # (Q, k) exact
+                  out[s0:s0 + len(qi)] = dist.mean(axis=1).reshape(len(qi), P)
+                  if progress:
+                      done = s0 + len(qi)
+                      el = time.time() - t0
+                      eta = el / done * (len(sel) - done)
+                      print("  LOO %d/%d images  elapsed %.0fs  eta %.0fs" % (done, len(sel), el, eta),
+                            flush=True)
+              return out
+
+
+          def aggregate(patch_scores, agg="max", topk=10):
+              if agg == "max":
+                  return patch_scores.max(axis=1)
+              if agg == "topk_mean":
+                  m = min(topk, patch_scores.shape[1])
+                  return np.sort(patch_scores, axis=1)[:, -m:].mean(axis=1)
+              raise ValueError("unknown agg: %s" % agg)
+
+
+          def conformal_rank(n, alpha):
+              """r = ceil((n+1)(1-alpha)), computed without float round-off surprises."""
+              return int(math.ceil(round((n + 1) * (1.0 - alpha), 9)))
+
+
+          def conformal_threshold(scores, alpha):
+              s = np.sort(np.asarray(scores, dtype=np.float64))
+              r = conformal_rank(len(s), alpha)
+              return float("inf") if r > len(s) else float(s[r - 1])
+
+
+          def auroc(y, s):
+              y = np.asarray(y)
+              s = np.asarray(s, dtype=np.float64)
+              pos, neg = s[y == 1], s[y == 0]
+              if len(pos) == 0 or len(neg) == 0:
+                  return float("nan")
+              gt = (pos[:, None] > neg[None, :]).mean()
+              eq = (pos[:, None] == neg[None, :]).mean()
+              return float(gt + 0.5 * eq)
+
+
+          def wilson(k, n, z=1.959964):
+              if n == 0:
+                  return (float("nan"), float("nan"))
+              p = k / n
+              den = 1 + z * z / n
+              c = (p + z * z / (2 * n)) / den
+              h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+              return (c - h, c + h)
+
+
+          def metrics(y, pred):
+              y = np.asarray(y)
+              pred = np.asarray(pred)
+              tp = int(((y == 1) & (pred == 1)).sum())
+              tn = int(((y == 0) & (pred == 0)).sum())
+              fp = int(((y == 0) & (pred == 1)).sum())
+              fn = int(((y == 1) & (pred == 0)).sum())
+              n, npos, nneg = len(y), tp + fn, tn + fp
+              div = lambda a, b: a / b if b else float("nan")
+              prec, rec = div(tp, tp + fp), div(tp, tp + fn)
+              f1 = div(2 * prec * rec, prec + rec) if (prec == prec and rec == rec) else float("nan")
+              return {
+                  "TP": tp, "TN": tn, "FP": fp, "FN": fn,
+                  "accuracy": (tp + tn) / n, "recall": rec, "specificity": div(tn, tn + fp),
+                  "precision": prec, "f1": f1,
+                  "recall_ci95": wilson(tp, npos), "specificity_ci95": wilson(tn, nneg),
+                  # integer tests: accuracy >= 95%  <=>  errors*20 <= n ; recall >= 95% <=> FN*20 <= n_pos
+                  "accuracy_ge_95": bool((fp + fn) * 20 <= n),
+                  "recall_ge_95": bool(fn * 20 <= npos),
+              }
+
+
+          # --------------------------------------------------------------------------
+          # Self-test against brute force (synthetic data)
+          # --------------------------------------------------------------------------
+          def _brute_loo(bank64, patches, k):
+              N = bank64.shape[0]
+              n_img = N // patches
+              out = np.empty((n_img, patches))
+              for j in range(n_img):
+                  mask = np.ones(N, dtype=bool)
+                  mask[j * patches:(j + 1) * patches] = False
+                  other = bank64[mask]
+                  q = bank64[j * patches:(j + 1) * patches]
+                  d = np.sqrt(((q[:, None, :] - other[None, :, :]) ** 2).sum(-1))
+                  d.sort(axis=1)
+                  out[j] = d[:, :k].mean(axis=1)
+              return out
+
+
+          def selftest():
+              rng = np.random.default_rng(12345)
+              P, D, n_img = 16, 8, 11
+              ok = True
+              for offset, rtol, atol in ((0.0, 1e-5, 1e-6), (1000.0, 0.0, 5e-3)):
+                  raw = (rng.normal(size=(n_img * P, D)) * 2.0 + offset).astype(np.float32)
+                  raw[5 * P:6 * P] = raw[6 * P:7 * P]  # image 5 duplicates image 6
+                  for k in (1, 3):
+                      ref = _brute_loo(raw.astype(np.float64), P, k)
+                      mean = raw.mean(axis=0, dtype=np.float64).astype(np.float32)
+                      bank = raw - mean
+                      # odd block sizes on purpose: exercises partial chunks and masking
+                      got = loo_patch_scores(bank, P, k=k, q_images=3, c_images=4)
+                      err = np.abs(got - ref)
+                      tol = atol + rtol * np.abs(ref)
+                      good = bool((err <= tol).all())
+                      print("selftest offset=%g k=%d  max|err|=%.3e  %s"
+                            % (offset, k, err.max(), "OK" if good else "FAIL"))
+                      ok &= good
+                      if k == 1:
+                          # duplicate image has an identical twin in the bank -> score 0
+                          good2 = bool(got[5].max() < 5e-3 and got[6].max() < 5e-3)
+                          # own patches must never count as neighbours
+                          good3 = bool(got[0].min() > 1e-3)
+                          print("selftest duplicate-image/self-exclusion checks:", good2, good3)
+                          ok &= good2 and good3
+              # subset of query images must agree with the full run
+              raw = rng.normal(size=(n_img * P, D)).astype(np.float32)
+              bank = raw - raw.mean(axis=0, dtype=np.float64).astype(np.float32)
+              full = loo_patch_scores(bank, P, k=2, q_images=2, c_images=3)
+              part = loo_patch_scores(bank, P, k=2, q_images=2, c_images=5, images=[7, 2, 10])
+              good = bool(np.allclose(part, full[[7, 2, 10]], rtol=1e-9, atol=1e-9))
+              print("selftest image-subset consistency:", "OK" if good else "FAIL")
+              ok &= good
+              # aggregation
+              ps = rng.normal(size=(5, 20))
+              ok &= bool(np.allclose(aggregate(ps, "max"), ps.max(1)))
+              ok &= bool(np.allclose(aggregate(ps, "topk_mean", 3), np.sort(ps, 1)[:, -3:].mean(1)))
+              # conformal rank vs exact rational arithmetic, incl. float edge cases
+              for n in (1, 2, 19, 20, 39, 99, 100, 319, 320):
+                  for a in (0.01, 0.05, 0.1, 0.2, 0.5):
+                      exact = math.ceil(Fraction(n + 1) * (1 - Fraction(str(a))))
+                      if conformal_rank(n, a) != exact:
+                          print("conformal rank mismatch", n, a, conformal_rank(n, a), exact)
+                          ok = False
+              sc = rng.normal(size=320)
+              thr = conformal_threshold(sc, 0.05)
+              ok &= bool(thr == np.sort(sc)[304])  # 305th smallest of 320
+              ok &= conformal_threshold(np.arange(19.0), 0.05) == 18.0  # r = 19 = n
+              ok &= conformal_threshold(np.arange(10.0), 0.05) == float("inf")  # r = 11 > n
+              print("selftest conformal: threshold uses rank", conformal_rank(320, 0.05), "of 320")
+              # AUROC vs explicit double loop
+              y = rng.integers(0, 2, 60)
+              s = np.round(rng.normal(size=60) + y, 1)  # rounding creates ties
+              num = 0.0
+              for a in s[y == 1]:
+                  for b in s[y == 0]:
+                      num += 1.0 if a > b else (0.5 if a == b else 0.0)
+              ref = num / ((y == 1).sum() * (y == 0).sum())
+              ok &= abs(auroc(y, s) - ref) < 1e-12
+              # metric criteria in integer form
+              y = np.array([1] * 119 + [0] * 41)
+              pred = y.copy()
+              pred[:5] = 0
+              pred[119:122] = 1  # FN=5, FP=3 -> errors 8
+              m = metrics(y, pred)
+              ok &= m["accuracy_ge_95"] and m["recall_ge_95"]
+              pred[5] = 0  # FN=6 -> recall 94.96%, errors 9
+              m = metrics(y, pred)
+              ok &= (not m["accuracy_ge_95"]) and (not m["recall_ge_95"])
+              print("SELFTEST", "PASSED" if ok else "FAILED")
+              if not ok:
+                  raise SystemExit(1)
+
+
+          # --------------------------------------------------------------------------
+          # I/O helpers
+          # --------------------------------------------------------------------------
+          def _find(patterns_dirs, name):
+              for d in patterns_dirs:
+                  hits = sorted(glob.glob(os.path.join(d, "**", name), recursive=True))
+                  if hits:
+                      return hits[0]
+              return None
+
+
+          def _pick_bank_key(z, patches, forced):
+              if forced:
+                  return forced
+              cands = [(z[k].shape[0], k) for k in z.files
+                       if z[k].ndim == 2 and np.issubdtype(z[k].dtype, np.floating)
+                       and z[k].shape[0] % patches == 0]
+              if not cands:
+                  raise SystemExit("No 2-D float array with rows divisible by %d in model.npz; keys: %s"
+                                   % (patches, z.files))
+              return max(cands)[1]
+
+
+          def _pick_thr_key(z, forced):
+              if forced:
+                  return forced
+              scal = [k for k in z.files if z[k].size == 1 and np.issubdtype(z[k].dtype, np.number)]
+              pref = [k for k in scal if "thr" in k.lower()]
+              if pref:
+                  return pref[0]
+              if len(scal) == 1:
+                  return scal[0]
+              raise SystemExit("Cannot identify the threshold key; scalar keys: %s (use --thr-key)" % scal)
+
+
+          def _to_binary(v):
+              s = str(v).strip().lower()
+              if s in ("good", "normal", "ok", "negative", "neg", "false", "0", "0.0", "nominal"):
+                  return 0
+              try:
+                  return 1 if float(s) > 0 else 0
+              except ValueError:
+                  return 1
+
+
+          def _read_scores_csv(path):
+              with open(path, newline="") as f:
+                  rd = csv.DictReader(f)
+                  rows = list(rd)
+                  cols = [c.strip() for c in rd.fieldnames]
+              low = {c.lower(): c for c in rd.fieldnames}
+
+              def pick(subs, exclude=()):
+                  for c in rd.fieldnames:
+                      lc = c.strip().lower()
+                      if any(s in lc for s in subs) and not any(e in lc for e in exclude):
+                          return c
+                  return None
+
+              c_score = pick(["score"])
+              c_label = pick(["label", "truth", "gt", "target", "y_true"], exclude=["pred"])
+              c_pred = pick(["pred"], exclude=["score"])
+              c_path = pick(["path", "image", "file", "name"])
+              if c_score is None:
+                  raise SystemExit("No score column in %s; columns: %s" % (path, cols))
+              score = np.array([float(r[c_score]) for r in rows])
+              if c_label is not None:
+                  y = np.array([_to_binary(r[c_label]) for r in rows])
+              elif c_path is not None:
+                  y = np.array([0 if "/good/" in r[c_path].replace("\\", "/").lower() else 1 for r in rows])
+              else:
+                  raise SystemExit("No label column in %s; columns: %s" % (path, cols))
+              pred = np.array([_to_binary(r[c_pred]) for r in rows]) if c_pred else None
+              paths = [r[c_path] for r in rows] if c_path else [str(i) for i in range(len(rows))]
+              print("scores.csv columns used: score=%s label=%s pred=%s path=%s"
+                    % (c_score, c_label, c_pred, c_path))
+              return paths, y, score, pred
+
+
+          def _fmt(m):
+              return ("acc %.2f%%  recall %.2f%% (95%% CI %.1f-%.1f)  spec %.2f%% (95%% CI %.1f-%.1f)  "
+                      "precision %.2f%%  F1 %.2f%%  TP %d TN %d FP %d FN %d" % (
+                          100 * m["accuracy"], 100 * m["recall"], 100 * m["recall_ci95"][0],
+                          100 * m["recall_ci95"][1], 100 * m["specificity"],
+                          100 * m["specificity_ci95"][0], 100 * m["specificity_ci95"][1],
+                          100 * m["precision"], 100 * m["f1"], m["TP"], m["TN"], m["FP"], m["FN"]))
+
+
+          # --------------------------------------------------------------------------
+          # Main workflow
+          # --------------------------------------------------------------------------
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--selftest", action="store_true")
+              ap.add_argument("--src-dirs", nargs="+", default=["out_src", "out"])
+              ap.add_argument("--out-dir", default="loo_out")
+              ap.add_argument("--patches", type=int, default=1024)
+              ap.add_argument("--k", type=int, default=1)
+              ap.add_argument("--agg", choices=["max", "topk_mean"], default="max")
+              ap.add_argument("--topk", type=int, default=10)
+              ap.add_argument("--alpha", type=float, default=ALPHA_FIXED)
+              ap.add_argument("--q-images", type=int, default=2)
+              ap.add_argument("--c-images", type=int, default=16)
+              ap.add_argument("--max-images", type=int, default=0, help="smoke run only (0 = all)")
+              ap.add_argument("--bank-key", default="")
+              ap.add_argument("--thr-key", default="")
+              a = ap.parse_args()
+
+              if a.selftest:
+                  selftest()
+                  return
+
+              model_path = _find(a.src_dirs, "model.npz")
+              if model_path is None:
+                  raise SystemExit("model.npz not found under %s" % a.src_dirs)
+              scores_path = _find([os.path.dirname(model_path)] + a.src_dirs, "scores.csv")
+              if scores_path is None:
+                  raise SystemExit("scores.csv not found")
+              print("model:", model_path, "\nscores:", scores_path)
+
+              z = np.load(model_path, allow_pickle=False)
+              print("npz keys:", {k: (z[k].shape, str(z[k].dtype)) for k in z.files})
+              bkey, tkey = _pick_bank_key(z, a.patches, a.bank_key), _pick_thr_key(z, a.thr_key)
+              bank = np.array(z[bkey], dtype=np.float32)
+              old_thr = float(np.asarray(z[tkey]).reshape(-1)[0])
+              N, D = bank.shape
+              n_img = N // a.patches
+              print("bank key=%s shape=%s -> %d images x %d patches; old threshold key=%s value=%.6f"
+                    % (bkey, bank.shape, n_img, a.patches, tkey, old_thr))
+              bank -= bank.mean(axis=0, dtype=np.float64).astype(np.float32)  # shift-invariant
+
+              smoke = a.max_images > 0
+              images = np.arange(min(a.max_images, n_img)) if smoke else None
+              t0 = time.time()
+              ps = loo_patch_scores(bank, a.patches, k=a.k, q_images=a.q_images, c_images=a.c_images,
+                                    images=images, progress=True)
+              loo = aggregate(ps, a.agg, a.topk)
+              print("LOO finished in %.0fs" % (time.time() - t0))
+
+              tau = conformal_threshold(loo, a.alpha)
+              rank = conformal_rank(len(loo), a.alpha)
+              old_q = float((loo <= old_thr).mean())
+              print("\nLOO normal-score stats: min %.4f  median %.4f  p95 %.4f  max %.4f"
+                    % (loo.min(), np.median(loo), np.percentile(loo, 95), loo.max()))
+              print("alpha=%.3f  n=%d  conformal rank=%d  NEW threshold=%.6f  (old=%.6f)"
+                    % (a.alpha, len(loo), rank, tau, old_thr))
+              print("old threshold sits at LOO-score quantile %.4f (LOO FPR it implies: %.4f)"
+                    % (old_q, 1 - old_q))
+
+              os.makedirs(a.out_dir, exist_ok=True)
+              with open(os.path.join(a.out_dir, "loo_train_scores.csv"), "w", newline="") as f:
+                  w = csv.writer(f)
+                  w.writerow(["train_image_index", "loo_score"])
+                  for i, s in enumerate(loo):
+                      w.writerow([i, "%.8f" % s])
+
+              paths, y, score, pred_old = _read_scores_csv(scores_path)
+              print("test images: %d  (defective %d, normal %d)" % (len(y), int(y.sum()), int((1 - y).sum())))
+              repro = None
+              if pred_old is not None:
+                  repro = float(((score > old_thr).astype(int) == pred_old).mean())
+                  print("saved predictions reproduced by (score > old threshold): %.4f" % repro)
+              m_old = metrics(y, (score > old_thr).astype(int))
+              m_new = metrics(y, (score > tau).astype(int))
+              au = auroc(y, score)
+              print("\nOLD threshold :", _fmt(m_old))
+              print("NEW threshold :", _fmt(m_new))
+              print("AUROC (threshold-free, unchanged): %.2f%%" % (100 * au))
+              print("Criteria at NEW threshold: errors=%d (need <= %d), FN=%d (need <= %d) -> acc>=95%%: %s, recall>=95%%: %s"
+                    % (m_new["FP"] + m_new["FN"], len(y) // 20, m_new["FN"], int(y.sum()) // 20,
+                       m_new["accuracy_ge_95"], m_new["recall_ge_95"]))
+
+              with open(os.path.join(a.out_dir, "test_recalibrated.csv"), "w", newline="") as f:
+                  w = csv.writer(f)
+                  w.writerow(["path", "label", "score", "pred_old", "pred_loo_conformal"])
+                  for p, yy, s in zip(paths, y, score):
+                      w.writerow([p, int(yy), "%.8f" % s, int(s > old_thr), int(s > tau)])
+
+              note = ("Follow-up benchmark, NOT an independent validation: the test results were inspected "
+                      "before this run. alpha=%.2f was fixed beforehand and no test label was used to choose "
+                      "any value. Leave-one-out conformal calibration is approximate (scores are dependent, "
+                      "bank of n-1 images vs n at test time); it is not an exact split-conformal guarantee. "
+                      "Test-score definition (k=%d, agg=%s, Euclidean, no extra smoothing) is ASSUMED to match "
+                      "the original pipeline." % (a.alpha, a.k, a.agg))
+              res = {
+                  "note": note, "smoke_run_not_valid": smoke, "alpha": a.alpha, "k": a.k, "agg": a.agg,
+                  "n_train_images": int(len(loo)), "conformal_rank": rank,
+                  "old_threshold": old_thr, "new_threshold": tau,
+                  "old_threshold_loo_quantile": old_q,
+                  "loo_stats": {"min": float(loo.min()), "median": float(np.median(loo)),
+                                "p95": float(np.percentile(loo, 95)), "max": float(loo.max())},
+                  "saved_pred_reproduced_by_old_threshold": repro,
+                  "auroc": au, "metrics_old_threshold": m_old, "metrics_new_threshold": m_new,
+              }
+              with open(os.path.join(a.out_dir, "loo_results.json"), "w") as f:
+                  json.dump(res, f, indent=2)
+              summ = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summ:
+                  with open(summ, "a") as f:
+                      f.write("### LOO conformal calibration (alpha=%.2f)\n\n" % a.alpha)
+                      f.write("| | old threshold | new threshold |\n|---|---|---|\n")
+                      f.write("| threshold | %.5f | %.5f |\n" % (old_thr, tau))
+                      for key in ("accuracy", "recall", "specificity", "precision", "f1"):
+                          f.write("| %s | %.2f%% | %.2f%% |\n" % (key, 100 * m_old[key], 100 * m_new[key]))
+                      for key in ("TP", "TN", "FP", "FN"):
+                          f.write("| %s | %d | %d |\n" % (key, m_old[key], m_new[key]))
+                      f.write("\nAUROC %.2f%% (unchanged).\n\n%s\n" % (100 * au, note))
+              print("\n" + note)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python -m py_compile loo_calibrate.py
+
+      - name: Self-test against brute force (synthetic data)
+        run: python loo_calibrate.py --selftest
+
+      - name: Run exact LOO calibration
+        env:
+          KNN_K: ${{ inputs.knn_k }}
+          IMAGE_AGG: ${{ inputs.image_agg }}
+          MAX_IMAGES: ${{ inputs.max_images }}
+        run: |
+          python loo_calibrate.py \
+            --src-dirs out_src out \
+            --out-dir loo_out \
+            --patches 1024 \
+            --k "$KNN_K" \
+            --agg "$IMAGE_AGG" \
+            --max-images "$MAX_IMAGES"
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: loo-calibration-results
+          path: loo_out/
+          if-no-files-found: warn
